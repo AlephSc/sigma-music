@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pentest v5 — metode baru</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:var(--font-sans,system-ui,sans-serif);color:var(--foreground);font-size:15px;line-height:1.6}
+  h1{font-size:24px;letter-spacing:-.02em;margin:0 0 4px}
+  h2{font-size:16px;margin:26px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--border)}
+  h3{font-size:14px;margin:0 0 5px}
+  p{margin:0 0 10px}
+  .sub{color:var(--muted-foreground);font-size:13px}
+  code{font-family:var(--font-mono,monospace);font-size:12px;background:var(--code-background);color:var(--code-foreground);padding:1px 5px;border-radius:4px}
+  pre{font-family:var(--font-mono,monospace);font-size:11.5px;background:var(--code-background);color:var(--code-foreground);padding:11px 13px;border-radius:10px;overflow-x:auto;margin:8px 0;line-height:1.5}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:9px;margin:14px 0 2px}
+  .stat{border:1px solid var(--border);border-radius:10px;padding:11px 13px}
+  .stat b{display:block;font-size:23px;line-height:1.2}
+  .stat span{font-size:10.5px;color:var(--muted-foreground);text-transform:uppercase;letter-spacing:.05em}
+  .card{border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin:10px 0}
+  .high{border-left:3px solid var(--destructive)}
+  .mid{border-left:3px solid var(--warning)}
+  .low{border-left:3px solid var(--info)}
+  .ok{border-left:3px solid var(--success)}
+  .badge{display:inline-block;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;padding:2px 7px;border-radius:99px;margin-left:6px;vertical-align:2px}
+  .b-high{background:var(--destructive-surface);color:var(--destructive-foreground)}
+  .b-mid{background:var(--warning-surface);color:var(--warning-foreground)}
+  .b-low{background:var(--info-foreground);color:var(--background)}
+  .b-ok{background:var(--success-surface);color:var(--success-foreground)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px;margin:8px 0}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+  th{font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted-foreground);font-weight:700}
+  ul{margin:5px 0 8px;padding-left:19px}
+  li{margin-bottom:3px}
+  .okc{color:var(--success-foreground)}
+</style>
+</head>
+<body>
+
+<h1>Pentest v5 — metode baru</h1>
+<p class="sub">27 Nov 2026 · white-box · OSV/CVE · IDOR · limiter · cache · prompt injection</p>
+
+<div class="grid">
+  <div class="stat"><b class="okc">0</b><span>CVE aktif</span></div>
+  <div class="stat"><b style="color:var(--destructive-foreground)">1</b><span>Tinggi</span></div>
+  <div class="stat"><b style="color:var(--warning-foreground)">2</b><span>Sedang</span></div>
+  <div class="stat"><b style="color:var(--info-foreground)">3</b><span>Rendah</span></div>
+  <div class="stat"><b class="okc">3</b><span>Ditutup sesi ini</span></div>
+</div>
+
+<p style="margin-top:13px">Sesi v1–v4 seluruhnya dari luar. Kali ini saya baca sumbernya. Hasilnya bukan kelas yang sama: tidak ada RCE atau injeksi, tetapi muncul <strong>satu host mati yang masih jadi default di bot</strong> dan <strong>penghitung yang meloloskan hampir dua kali batasnya</strong> — keduanya tidak akan terlihat dari sapuan permukaan.</p>
+
+<h2>Temuan baru</h2>
+
+<div class="card high">
+  <h3>F-33 — Host <code>workers.dev</code> mati, bot masih menunjuk ke sana<span class="badge b-high">Tinggi</span></h3>
+  <pre>GET https://sigma-music-worker.alephsc25.workers.dev/v1/health
+→ 404 text/plain "error code: 1042"   (17 byte, semua path)</pre>
+  <p>DNS tetap resolve (104.21.54.61) — yang hilang rute <code>workers.dev</code>-nya, bukan namanya. <code>bot/src/index.ts:23</code> masih memakai host itu sebagai default, dan <code>docs/DEPLOYMENT.md:40</code> masih mencontohkannya.</p>
+  <p>Bot yang di-deploy ulang tanpa mengisi <code>WORKER_URL</code> akan hidup tapi setiap cek ketersediaan dan chat-nya <code>404</code>, tanpa error yang menjelaskan sebabnya.</p>
+</div>
+
+<div class="card mid">
+  <h3>F-34 — Kuota booking meloloskan ~2× batas<span class="badge b-mid">Sedang</span></h3>
+  <pre>2027-05-01 … 05-17  → 17× 201
+2027-05-18 … 05-22  → 5× 429
+2027-05-23 … 05-24  → 2× 201    ← lolos lagi</pre>
+  <p>Batasnya 10/jam. <code>checkRateLimit()</code> membaca, mendorong, lalu menulis ke KV tanpa atomisitas — dua isolate membaca daftar lama, sama-sama lolos, lalu saling menimpa. Pola sama berlaku untuk login (30/15 mnt), chat, dan admin-api. Efek samping: <code>Retry-After</code> bisa mundur.</p>
+</div>
+
+<div class="card mid">
+  <h3>F-35 — <code>session_id</code> chat tanpa pemilik<span class="badge b-mid">Sedang</span></h3>
+  <p><code>rag/chat.ts:302</code> mengambil sesi hanya lewat UUID, tanpa mencocokkan <code>ip_hash</code>. Klien B dengan User-Agent berbeda, hanya berbekal UUID dari respons A, lalu bertanya “siapa nama saya” dan dijawab: <em>“Nama Anda: Budi Santoso, Tanggal acara: 15 Desember 2026.”</em></p>
+  <p>UUID tidak tampil ke pengguna, jadi ini bukan kebocoran massal — tetapi penyadapan lewat DevTools/log, penguncian 20 giliran, dan penghabisan jatah 5/menit per sesi semuanya terbuka.</p>
+</div>
+
+<div class="card low">
+  <h3>F-36 · F-37 · F-38 — konfigurasi & kontrak<span class="badge b-low">Rendah</span></h3>
+  <ul>
+    <li>Origin API punya dua sumber dengan default berbeda: <code>api.ts</code> → <code>localhost:8787</code>, <code>next.config.ts</code> → <code>api.sigmamusic.my.id</code>. Env hilang saat build = app hidup tapi API mati, dan CSP menyetujui host yang salah. API juga <strong>tanpa HSTS</strong>.</li>
+    <li><code>PUT /v1/admin/settings</code> menerima kunci sembarang — salah ketik tersimpan diam-diam. <code>/v1/admin/chats</code> tanpa pagination.</li>
+    <li>Karena guard Content-Type jalan sebelum routing, <code>PUT</code>/<code>PATCH</code> di rute GET-only menjawab <code>415</code>, bukan <code>405</code>.</li>
+  </ul>
+</div>
+
+<h2>CVE dependensi</h2>
+<p>Kueri OSV untuk 10 paket pada versi terkunci: <strong>nol advisory</strong>. Basis data memuat 84 advisory <code>next</code> dan 57 <code>hono</code> — yang menyelamatkan semuanya adalah rentang versi.</p>
+<table>
+  <tr><th>CVE relevan</th><th>Fix</th><th>Terpasang</th><th>Status</th></tr>
+  <tr><td>RCE Image Optimization (GHSA-2464, 2xp9)</td><td>16.4.1 / 16.3.3</td><td>16.4.6</td><td class="okc">aman</td></tr>
+  <tr><td>Bypass middleware App Router (GHSA-267c, 26hh)</td><td>16.2.6</td><td>16.4.6</td><td class="okc">aman</td></tr>
+  <tr><td>Zod memory exhaustion (CVE-2023-54404)</td><td>4.6.6</td><td>3.25.76</td><td>tak terjangkau — <code>.strict()</code></td></tr>
+  <tr><td>Zod DoS (GHSA-m95q)</td><td>3.22.3</td><td>3.25.76</td><td class="okc">aman</td></tr>
+</table>
+<p class="sub">Lockfile memuat <code>zod</code> dua kali (3.22.3 bersarang, 3.25.76 teratas); tidak ada duplikasi <code>next</code>/<code>react</code>.</p>
+
+<h2>Ditutup di sesi ini</h2>
+<div class="card ok">
+  <ul>
+    <li><strong>F-31</strong> — honeypot kini <code>400</code> + <code>"honeypot":true</code> dengan detail muat ulang/hubungi WA.</li>
+    <li><strong>F-32</strong> — login tidak lagi menghitung percobaan berhasil (<code>resetRateLimit</code> saat sukses, kuota per-IP <em>dan</em> per-email); <code>DELETE</code> knowledge/blocks kini <code>404</code>.</li>
+    <li><strong>F-13</strong> — AI hidup (<code>"fallback":false</code>, jawaban RAG bersitasi), limiter berfungsi 6/menit per IP dan 5/menit per sesi, pesan tersimpan dengan isi.</li>
+  </ul>
+</div>
+
+<h2>Uji negatif yang lulus</h2>
+<table>
+  <tr><th>Uji</th><th>Hasil</th></tr>
+  <tr><td>Prototype pollution <code>__proto__</code> / <code>constructor.prototype</code></td><td><code>400</code> via <code>.strict()</code></td></tr>
+  <tr><td>JSON kedalaman ~2.000</td><td><code>400</code> rapi</td></tr>
+  <tr><td>Open redirect <code>//evil.com</code>, <code>/\evil.com</code></td><td>tetap same-origin</td></tr>
+  <tr><td>CRLF di query</td><td>tanpa injeksi header</td></tr>
+  <tr><td>SSRF optimizer: metadata, localhost, <code>file://</code>, remote</td><td><code>400</code> — terkunci ke aset lokal</td></tr>
+  <tr><td>Source map <code>*.js.map</code></td><td><code>403</code>, tanpa kebocoran source</td></tr>
+  <tr><td>Rahasia di 8 chunk (<code>sk-</code>, <code>AIza</code>, JWT)</td><td>tidak ada</td></tr>
+  <tr><td><code>JWT_SECRET</code> vs 11.160 kandidat offline</td><td>tidak ketemu</td></tr>
+  <tr><td>Prompt injection minta system prompt &amp; API key</td><td>ditahan</td></tr>
+  <tr><td>Variasi header auth (<code>bearer</code>, <code>BEARER</code>, spasi)</td><td>hanya <code>Bearer</code> persis</td></tr>
+</table>
+
+<h2>Masih terbuka</h2>
+<div class="card high">
+  <ul>
+    <li><strong>F-02</strong> — <code>CF-Connecting-IP</code> → <code>403 error code: 1000</code>, bahkan dengan IP asli.</li>
+    <li><strong>F-29</strong> — WAF memblokir <code>Python-urllib</code> (<code>1010</code>); <code>python-requests</code>, curl, Go, axios lolos.</li>
+    <li><strong>F-08</strong> — <code>CAA</code>, <code>TXT</code>, <code>MX</code>, DMARC kosong; DNSSEC nonaktif; zona DNS-only.</li>
+    <li><strong>F-21</strong> — bundle masih memetakan API admin tanpa login.</li>
+  </ul>
+</div>
+
+<h2>Prioritas</h2>
+<table>
+  <tr><th>#</th><th>Tindakan</th><th>Alasan</th></tr>
+  <tr><td>1</td><td>Hidupkan <code>workers.dev</code> atau 301; perbaiki default bot &amp; docs</td><td>Bot mati diam-diam</td></tr>
+  <tr><td>2</td><td>Limiter → Durable Object / Rate Limiting Binding</td><td>Batas 10/jam nyatanya ~19</td></tr>
+  <tr><td>3</td><td>Ikat <code>session_id</code> ke <code>ip_hash</code></td><td>Penyadapan &amp; penguncian sesi</td></tr>
+  <tr><td>4</td><td>Proxy Full(strict) + WAF + CAA + DNSSEC + SPF/DKIM/DMARC</td><td>Postur tepi</td></tr>
+  <tr><td>5</td><td>Longgarkan WAF untuk <code>Python-urllib</code></td><td>Skrip &amp; monitor umum</td></tr>
+</table>
+
+<p class="sub" style="margin-top:16px">Produksi bersih: 19 booking dihapus, 0 tanggal tutup, 1 dokumen knowledge, token dicabut. Sesi chat bertambah dan tidak punya endpoint hapus. Satu klaim belum terbukti langsung: <code>pending</code> tidak tampil di kalender (kode menyatakan begitu, uji terhalang kuota).</p>
+
+</body>
+</html>
